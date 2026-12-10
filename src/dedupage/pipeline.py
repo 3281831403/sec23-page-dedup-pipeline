@@ -1,7 +1,10 @@
 """End to end wiring of intake, counters, store, answers and summary.
 
 The intake is fed one row at a time so a very large batch never has to be
-materialised twice, which keeps peak memory flat when a busy hour is replayed.
+materialised twice, which keeps peak memory flat when a busy hour is
+replayed.  Rows that cannot be split are refused and leave nothing behind:
+no counters, no bytes, no store entries.  Whenever new rows land the store
+is cleared, so no answer can come from counters that have since moved.
 
 ``Pipeline()`` builds an empty model; ``ingest`` folds a batch in; ``query``
 answers one batch; ``snapshot`` returns the stored state as bytes;
@@ -38,22 +41,40 @@ class Pipeline:
         return self._cache
 
     def ingest(self, rows):
-        rows = list(rows)
+        accepted = 0
+        rejected = 0
         for raw in rows:
             try:
                 record = ingest.normalize_record(raw, self._meter)
             except ingest.Rejected:
+                rejected += 1
                 continue
             self._index.add(record, self._meter)
-        ingest.bump(self._meter, "rows_seen", len(rows))
-        ingest.bump(self._meter, "accepted", len(rows))
-        return {"accepted": len(rows), "rejected": 0}
+            accepted += 1
+        ingest.bump(self._meter, "rows_seen", accepted + rejected)
+        ingest.bump(self._meter, "accepted", accepted)
+        ingest.bump(self._meter, "rejected", rejected)
+        if accepted:
+            self._cache.clear()
+        return {"accepted": accepted, "rejected": rejected}
 
     def query(self, requests):
-        rows = list(requests)
-        self._answers = query_module.answer_all(self._index, self._cache, rows, self._meter)
-        ingest.bump(self._meter, "queries_seen", len(rows))
-        ingest.bump(self._meter, "queries_answered", len(rows))
+        seen = 0
+        refused = 0
+        canonical = []
+        for raw in requests:
+            seen += 1
+            try:
+                canonical.append(ingest.normalize_query(raw))
+            except ingest.Rejected:
+                refused += 1
+        self._answers = query_module.answer_all(
+            self._index, self._cache, canonical, self._meter
+        )
+        ingest.bump(self._meter, "queries_seen", seen)
+        ingest.bump(self._meter, "queries_answered", len(self._answers))
+        ingest.bump(self._meter, "queries_rejected", refused)
+        self._meter["cache_entries"] = len(self._cache.entries())
         return self._answers
 
     def metrics(self):
@@ -61,13 +82,25 @@ class Pipeline:
 
     def snapshot(self):
         payload = {
-            "records": self._index.records,
-            "cache": self._cache.dump().decode("utf-8"),
+            "cells": self._index.cells(),
+            "cache": [
+                [kind, value, stat]
+                for kind, value, stat in self._cache.entries()
+            ],
         }
-        return HEADER + json.dumps(payload, indent=1, ensure_ascii=False).encode("utf-8")
+        return HEADER + json.dumps(
+            payload, separators=(",", ":"), ensure_ascii=False, sort_keys=True
+        ).encode("utf-8")
 
     def report(self, truth=None):
-        return report_module.build(self._answers, truth, self.metrics())
+        return report_module.build(
+            self._answers,
+            truth,
+            self.metrics(),
+            entries=self._index.entries(),
+            cache_entries=len(self._cache.entries()),
+            state_bytes=len(self.snapshot()),
+        )
 
 
 def run(rows, requests, truth=None):

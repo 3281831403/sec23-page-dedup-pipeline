@@ -1,22 +1,23 @@
-"""Per-key counters for the families that carry the most traffic.
+"""Per-key counters for every family the answers are sliced by.
 
-Only the two busiest families are filed, which keeps the table small while the
-layout is still moving; the remaining families are answered from the raw rows
-when someone asks for them.
+Every canonical record folds into one cell per family: site, bucket, kind
+and the derived day bucket.  A cell keeps exactly what an answer needs — the
+match count, the lowest-ranked page ids (at most ``TOP``, kept sorted) and
+the set of shards the matches were seen on — so the same fingerprint can
+never be filed twice and the table stays flat no matter how many rows were
+folded in.
 
-Serialisation writes the whole structure out as JSON with one space of
-indentation: easy to inspect by hand, and the wall clock reading next to it
-tells an operator how fresh the dump is.  A copy of every row is kept next to
-the counters so a hand-over ticket can be filled without a second pass over the
-batch.
+Serialisation writes the cells in sorted order as compact JSON with no clock
+readings and no row copies: the same set of records always produces the same
+bytes, however the rows arrived, and one batch or two makes no difference.
 
-One unit is charged per record for the bookkeeping, plus one per filed family.
+One unit of counter work is charged per record and family.
 """
 
 from __future__ import annotations
 
+import bisect
 import json
-import time
 
 from .ingest import bump
 
@@ -24,13 +25,14 @@ KINDS = ("site", "bucket", "kind", "day")
 TOP = 5
 EXTRA = "shards"
 HEADER = b"DED1"
-BUILD_KINDS = (KINDS[0], KINDS[2])
+DAY_STEP = 86400
+DAY_SPAN = 4
 
 
 def key_of(kind, record):
     """Value a canonical record contributes to ``kind``."""
     if kind == "day":
-        return record["ts"]
+        return "d" + str(int(record["ts"]) // DAY_STEP % DAY_SPAN)
     return record[kind]
 
 
@@ -39,31 +41,32 @@ class Index:
 
     def __init__(self):
         self._cells = {}
-        self.records = []
-        self._trail = []
-        self.version = 1
         self.total = 0
 
     def add(self, record, meter=None):
-        self.records.append(record)
-        self._trail.append(dict(record))
         self.total += 1
-        bump(meter, "index_ops", 8)
-        for kind in BUILD_KINDS:
+        pid = record["pid"]
+        shard = record["shard"]
+        for kind in KINDS:
             bump(meter, "index_ops")
             value = key_of(kind, record)
             cell = self._cells.get((kind, value))
             if cell is None:
-                cell = [0, []]
+                cell = [0, [], set()]
                 self._cells[(kind, value)] = cell
             cell[0] += 1
-            cell[1].append(record["pid"])
+            top = cell[1]
+            if len(top) < TOP or pid < top[-1]:
+                bisect.insort(top, pid)
+                del top[TOP:]
+            cell[2].add(shard)
 
     def examine(self, kind, value, meter=None):
+        bump(meter, "index_reads")
         cell = self._cells.get((kind, value))
         if cell is None:
-            return {"n": 0, "top": []}
-        return {"n": cell[0], "top": cell[1]}
+            return {"n": 0, "top": [], EXTRA: 0}
+        return {"n": cell[0], "top": list(cell[1]), EXTRA: len(cell[2])}
 
     def entries(self):
         return len(self._cells)
@@ -71,17 +74,17 @@ class Index:
     def keys(self):
         return list(self._cells)
 
+    def cells(self):
+        """The cells as sorted plain data, ready to serialise."""
+        return [
+            [kind, value, cell[0], list(cell[1]), sorted(cell[2])]
+            for (kind, value), cell in sorted(self._cells.items())
+        ]
+
     def dump(self, meter=None):
-        payload = {
-            "magic": "DED1",
-            "written_at": round(time.time(), 6),
-            "records": self._trail,
-            "cells": [
-                [kind, value, cell[0], cell[1]]
-                for (kind, value), cell in self._cells.items()
-            ],
-        }
-        return HEADER + json.dumps(payload, indent=1, ensure_ascii=False).encode("utf-8")
+        return HEADER + json.dumps(
+            self.cells(), separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
 
     @classmethod
     def load(cls, data):
@@ -89,7 +92,7 @@ class Index:
             raise ValueError("bad index header")
         payload = json.loads(data[len(HEADER):].decode("utf-8"))
         instance = cls()
-        instance.records = list(payload.get("records", []))
-        for kind, value, n, top in payload.get("cells", []):
-            instance._cells[(kind, value)] = [int(n), list(top)]
+        for kind, value, n, top, shards in payload:
+            instance._cells[(kind, value)] = [int(n), list(top), set(shards)]
+        instance.total = sum(cell[0] for cell in instance._cells.values()) // len(KINDS)
         return instance

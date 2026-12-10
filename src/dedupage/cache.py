@@ -1,9 +1,12 @@
 """Bounded store for assembled answers.
 
-The key of an entry is the value that was asked about: values are unique enough
-in practice, and a narrow key keeps the store small.  When the store is full
-one resident is dropped so a burst of distinct requests cannot grow it without
-bound; dropping the lowest key keeps that choice cheap.
+The key of an entry is the full ``(family, value)`` pair: the same value
+asked under two families is two different questions and is stored twice.
+The resident count never exceeds the capacity — a store that is asked to
+hold more drops the lowest key, and a store with no room holds nothing.
+Because entries are only written from the counter table and the table is
+cleared out from under the store whenever new rows land, a stored answer
+can never drift from the counters.
 
 Values are handed back exactly as they were stored.
 """
@@ -23,12 +26,11 @@ class Cache:
 
     def __init__(self, index, capacity=DEFAULT_CAPACITY):
         self._index = index
-        self._capacity = int(capacity)
+        self._capacity = max(0, int(capacity))
         self._items = {}
 
     def lookup(self, kind, value, meter=None):
-        bump(meter, "query_ops")
-        slot = self._items.get(value)
+        slot = self._items.get((kind, value))
         if slot is None:
             bump(meter, "cache_misses")
             return None
@@ -36,12 +38,16 @@ class Cache:
         return slot["stat"]
 
     def store(self, kind, value, stat, meter=None):
-        if value not in self._items and len(self._items) > self._capacity:
-            self._items.pop(sorted(self._items)[0])
-        self._items[value] = {"kind": kind, "stat": stat}
+        key = (kind, value)
+        if key not in self._items:
+            if self._capacity <= 0:
+                return
+            while len(self._items) >= self._capacity:
+                self._items.pop(min(self._items))
+        self._items[key] = {"kind": kind, "stat": stat}
 
     def peek(self, kind, value):
-        slot = self._items.get(value)
+        slot = self._items.get((kind, value))
         return None if slot is None else slot["stat"]
 
     def clear(self):
@@ -49,13 +55,15 @@ class Cache:
 
     def entries(self):
         return [
-            (slot["kind"], value, slot["stat"]["n"], slot["stat"]["top"])
-            for value, slot in self._items.items()
+            (kind, value, slot["stat"])
+            for (kind, value), slot in sorted(self._items.items())
         ]
 
     def dump(self, meter=None):
         payload = [
-            [slot["kind"], value, slot["stat"]["n"], slot["stat"]["top"]]
-            for value, slot in sorted(self._items.items())
+            [kind, value, slot["stat"]]
+            for (kind, value), slot in sorted(self._items.items())
         ]
-        return HEADER + json.dumps(payload, indent=1, ensure_ascii=False).encode("utf-8")
+        return HEADER + json.dumps(
+            payload, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
